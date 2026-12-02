@@ -55,7 +55,7 @@ type gameRoom struct {
 	round    int
 	startsAt time.Time
 	endsAt   time.Time
-	winner   *int
+	winner   *gamePlayer
 	players  map[int]*gamePlayer
 	order    []int
 }
@@ -217,9 +217,16 @@ func (r *gameRoom) snapshot(now time.Time) map[string]any {
 			players = append(players, p)
 		}
 	}
+	var winner *int
+	if r.winner != nil {
+		winner = &r.winner.ID
+		if !r.winner.Connected {
+			players = append(players, r.winner)
+		}
+	}
 	return map[string]any{"type": "room", "code": r.code, "host": r.host, "phase": r.phase,
 		"round": r.round, "serverTime": now.UnixMilli(), "startsAt": r.startsAt.UnixMilli(),
-		"endsAt": r.endsAt.UnixMilli(), "target": r.target, "winner": r.winner, "players": players}
+		"endsAt": r.endsAt.UnixMilli(), "target": r.target, "winner": winner, "players": players}
 }
 
 func (h *gameHub) broadcastRoom(r *gameRoom, now time.Time) {
@@ -399,13 +406,26 @@ func validPose(p gamePose) bool {
 		math.Abs(p.X) <= 1e9 && math.Abs(p.Y) <= 300 && math.Abs(p.Angle) <= 10000
 }
 
+func (r *gameRoom) driverDone(p *gamePlayer) bool {
+	return p.Drive != nil && (p.Drive.Crashed || r.target > 0 && p.Drive.Distance >= r.target)
+}
+
+func (r *gameRoom) allDriversDone() bool {
+	for _, p := range r.players {
+		if !r.driverDone(p) {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *gameHub) drive(c *gameClient, input gameInput, now time.Time) {
 	r := c.room
 	if r == nil || r.phase != "racing" || input.Round != r.round {
 		return
 	}
 	p := r.players[c.id]
-	if p == nil || p.Drive != nil && p.Drive.Crashed ||
+	if p == nil || r.driverDone(p) ||
 		input.Car == nil || len(input.Wheels) != 2 || !validPose(*input.Car) ||
 		!validPose(input.Wheels[0]) || !validPose(input.Wheels[1]) ||
 		math.IsNaN(input.Distance) || math.IsInf(input.Distance, 0) || input.Distance < 0 {
@@ -430,28 +450,22 @@ func (h *gameHub) drive(c *gameClient, input gameInput, now time.Time) {
 			h.sendBytes(member, message)
 		}
 	}
-	if r.target > 0 && distance >= r.target {
-		winner := c.id
-		h.finish(r, now, &winner)
-		return
+	firstFinish := r.winner == nil && !drive.Crashed && r.driverDone(p)
+	if firstFinish {
+		r.winner = p
 	}
-	allCrashed := true
-	for _, member := range r.players {
-		if member.Drive == nil || !member.Drive.Crashed {
-			allCrashed = false
-			break
-		}
-	}
-	if allCrashed {
-		h.finish(r, now, nil)
+	if r.driverDone(p) && r.allDriversDone() {
+		h.finish(r, now)
+	} else if firstFinish {
+		h.broadcastRoom(r, now)
 	}
 }
 
-func (h *gameHub) finish(r *gameRoom, now time.Time, winner *int) {
+func (h *gameHub) finish(r *gameRoom, now time.Time) {
 	if r.phase == "results" {
 		return
 	}
-	if winner == nil {
+	if r.winner == nil {
 		best := -1.0
 		tie := false
 		for _, p := range r.players {
@@ -461,20 +475,18 @@ func (h *gameHub) finish(r *gameRoom, now time.Time, winner *int) {
 			}
 			if distance > best {
 				best = distance
-				id := p.ID
-				winner = &id
+				r.winner = p
 				tie = false
 			} else if distance == best {
 				tie = true
 			}
 		}
 		if tie {
-			winner = nil
+			r.winner = nil
 		}
 	}
 	r.phase = "results"
 	h.presence()
-	r.winner = winner
 	h.broadcastRoom(r, now)
 }
 
@@ -483,6 +495,7 @@ func (h *gameHub) leave(c *gameClient, now time.Time) {
 	if r == nil {
 		return
 	}
+	r.players[c.id].Connected = false
 	delete(r.players, c.id)
 	c.room = nil
 	for i, id := range r.order {
@@ -502,8 +515,8 @@ func (h *gameHub) leave(c *gameClient, now time.Time) {
 	if r.phase == "countdown" {
 		r.phase = "lobby"
 	}
-	if r.phase == "racing" && len(r.players) < 2 {
-		h.finish(r, now, nil)
+	if r.phase == "racing" && (r.allDriversDone() || r.winner == nil && len(r.players) < 2) {
+		h.finish(r, now)
 	} else {
 		h.broadcastRoom(r, now)
 	}
@@ -549,7 +562,7 @@ func (h *gameHub) tick(now time.Time) {
 			h.broadcastRoom(r, now)
 		}
 		if r.phase == "racing" && !r.endsAt.IsZero() && !now.Before(r.endsAt) {
-			h.finish(r, now, nil)
+			h.finish(r, now)
 		}
 	}
 }

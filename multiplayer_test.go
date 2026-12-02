@@ -85,6 +85,18 @@ func TestGameSocketAllowsSixPlayersAndBroadcastsRace(t *testing.T) {
 	if drive := gameRead(t, clients[0], "drive"); int(drive["id"].(float64)) != ids[5] {
 		t.Fatalf("wrong driver's state: %+v", drive)
 	}
+	if room := gameRead(t, clients[0], "room"); room["phase"] != "racing" || int(room["winner"].(float64)) != ids[5] {
+		t.Fatalf("the winner should be recorded while rivals are still racing: %+v", room)
+	}
+	gameRead(t, clients[5], "drive")
+	for i := 0; i < 5; i++ {
+		distance := 1000 - 100*i
+		gameSend(t, clients[i], map[string]any{"type": "drive", "round": 1, "car": pose,
+			"wheels": []any{pose, pose}, "distance": distance, "crashed": i != 0})
+		if drive := gameRead(t, clients[5], "drive"); int(drive["id"].(float64)) != ids[i] {
+			t.Fatalf("winner should keep receiving rival drives: %+v", drive)
+		}
+	}
 	result := gameRead(t, clients[0], "room")
 	if result["phase"] != "results" || int(result["winner"].(float64)) != ids[5] {
 		t.Fatalf("unexpected result: %+v", result)
@@ -119,11 +131,8 @@ func TestRaceModesAndPublicLobby(t *testing.T) {
 			h.tick(now.Add(4 * time.Second))
 			pose := gamePose{X: 1500}
 			h.drive(host, gameInput{Round: 1, Car: &pose, Wheels: []gamePose{pose, pose}, Distance: 1500}, now.Add(5*time.Second))
-			if goal == 1000 && host.room.phase != "results" {
-				t.Fatal("1000m should finish")
-			}
-			if goal != 1000 && host.room.phase != "racing" {
-				t.Fatal("longer modes must continue beyond 1000m")
+			if host.room.phase != "racing" || (host.room.winner != nil) != (goal == 1000) {
+				t.Fatal("only 1000m should have a winner, and the room should still be racing")
 			}
 			if goal == 0 {
 				h.tick(now.Add(24 * time.Hour))
@@ -140,6 +149,25 @@ func TestRaceModesAndPublicLobby(t *testing.T) {
 			}
 			if last["type"] != "presence" || len(last["players"].([]any)) != 8 {
 				t.Fatal("presence must include racing players")
+			}
+			if goal == 1000 {
+				r := host.room
+				finalDrive := r.winner.Drive
+				h.drive(host, gameInput{Round: 1, Car: &pose, Wheels: []gamePose{pose, pose}, Distance: 1500, Crashed: true}, now.Add(6*time.Second))
+				if r.winner.Drive != finalDrive {
+					t.Fatal("a finished driver's pose and outcome must be final")
+				}
+				h.leave(host, now.Add(7*time.Second))
+				for id := 2; id < 8; id++ {
+					h.leave(h.clients[id], now.Add(8*time.Second))
+				}
+				if r.phase != "racing" || r.winner.ID != host.id || r.winner.Connected {
+					t.Fatal("the last active driver should keep racing after the winner leaves")
+				}
+				h.tick(r.endsAt)
+				if r.phase != "results" || r.winner.ID != host.id {
+					t.Fatal("the deadline must preserve the first finisher")
+				}
 			}
 		})
 	}
